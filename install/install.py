@@ -2,6 +2,7 @@
 """从唯一源码安装或核对 ruan-project2novel。只替换可辨认的历史版本。"""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -48,8 +49,14 @@ def source():
 
 
 def git(*args):
+    # 旧版的依据只来自维护仓。启动目录可能是另一工作树或 Git 钩子。
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"):
+        env.pop(key, None)
     return subprocess.run(["git", "--no-replace-objects", "-C", str(ROOT), *args],
-                          check=True, capture_output=True).stdout
+                          check=True, capture_output=True, env=env).stdout
 
 
 def known_release(installed):

@@ -107,10 +107,13 @@ class Book:
 
 QUOTE = re.compile(r"^ {0,3}> ?")
 BULLET = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
+HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+|$)")
+UNDERLINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*")
+SEPARATOR = re.compile(r" {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*")
 
 
 def lines(text, page):
-    """只为判断代码范围剥去列表缩进和引用符。返回原文及原行号。"""
+    """跳过代码块，保留行号、原文以及是否位于列表或引用内。"""
     fence = None
     parents = []  # 按嵌套顺序记下每层的列表缩进或引用符
     can_indent = True
@@ -147,6 +150,10 @@ def lines(text, page):
                 parents.append(">")
                 line = line[quote.end():]
             elif bullet:
+                # 普通段落中只有从 1 开始的有序列表能打断段落。
+                marker = line[:bullet.start(1)].strip()
+                if not can_indent and marker[0].isdigit() and int(marker[:-1]) != 1:
+                    break
                 padding = len(bullet[1])
                 width = bullet.start(1) + (padding if 1 <= padding <= 4 else 1)
                 parents.append(" " * width)
@@ -160,8 +167,8 @@ def lines(text, page):
         if match and not (match[1][0] == "`" and "`" in match[2]):
             fence = (match[1], number)
             continue
-        can_indent = not line.strip() or bool(re.match(r"^ {0,3}#{1,6}(?: |$)", line))
-        yield number, raw
+        can_indent = not line.strip() or bool(HEADING.match(line) or SEPARATOR.fullmatch(line))
+        yield number, raw, bool(parents)
     if fence:
         raise Problem(f"{page}:{fence[1]} 代码围栏未闭合，请补齐结束标记")
 
@@ -184,8 +191,9 @@ def contents(book, warnings):
     title = text.split("\n", 1)[0]
     if not title.startswith("# ") or not plain(title[2:]):
         raise Problem("README.md:1 首行应为 # 纯文本书名")
+    check_visible(title, f"{COVER}:1")
     # 前言可以讨论“目录”本身。只有围栏外的最后一个独立标题定义阅读顺序。
-    start = max((n for n, line in lines(text, COVER) if line == "## 目录"), default=None)
+    start = max((n for n, line, _ in lines(text, COVER) if line == "## 目录"), default=None)
     if start is None:
         raise Problem("README.md 缺少独立的 ## 目录，请置于前言之后")
     source = text.split("\n")
@@ -196,12 +204,14 @@ def contents(book, warnings):
         if not line.strip():
             continue
         if line.startswith("### ") and plain(line[4:]):
+            check_visible(line, f"{COVER}:{n}")
             volume = line
             continue
         match = ENTRY.fullmatch(line)
         if not match or not plain(match[1]):
             raise Problem(f"README.md:{n} 目录只允许空行、### 卷名或 - [纯文本章名](正文/C001.md)，请检查章路径")
         name, path = match.groups()
+        check_visible(name, f"{COVER}:{n}")
         number = CHAPTER.fullmatch(path)[1]
         if number in seen:
             raise Problem(f"README.md:{n} 章号 {number} 重复，请核对目录")
@@ -222,36 +232,55 @@ UNSUPPORTED = re.compile(
     r"|<\s*(?:img|iframe|embed|object|script|style|video|audio|source|link)\b",
     re.I,
 )
-# 技术说明可以提到 /tmp/ 这样的通用目录名。具体本机文件另作处理。
+# 绝对路径从词首开始。src/views/home/index.vue 中的 home 属于项目目录。
 LOCAL = re.compile(
     r"file:/{1,3}|(?<![A-Za-z0-9])[a-z]:[\\/]|\\\\[^\\\s]+\\"
-    r"|~/|_工作区[/\\]|/(?:home|Users|mnt|private|root|Volumes|tmp|var|etc|opt)/(?=[^\s`，。、：；！？）》”’\])},;])",
+    r"|~/|_工作区[/\\]|(?<![\w./+-])/(?:home|Users|mnt|private|root|Volumes|tmp|var|etc|opt)/"
+    r"(?=[^\s`，。、：；！？）》”’\])},;])",
     re.I,
 )
 
 
-def public_preface(cover):
-    """仅选公开段落，遇下一个一级或二级标题即停。"""
-    start = None
-    end = None
-    source = cover.split("\n")
-    previous_text = 0
-    for n, line in lines(cover, COVER):
+def check_visible(text, where):
+    if LOCAL.search(html.unescape(text)):
+        raise Problem(f"{where} 发现疑似本机或工作区路径，请改用公开相对路径或脱敏示例")
+
+
+def public_preface(cover, include):
+    """返回公开前言和原文行偏移。下划线属于它上面连续的整个普通段落。"""
+    start = end = paragraph = None
+    previous = 0
+    after_container = False
+    for n, line, nested in lines(cover, COVER):
         if line == "## 公开前言":
             if start is not None:
                 raise Problem(f"{COVER}:{n} 公开前言重复，请只保留一处")
-            start = n
-        elif start is not None and end is None:
-            if re.match(r"^ {0,3}#{1,2}(?:[ \t]+|$)", line):
-                end = n - 1
-            elif previous_text == n - 1 and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line):
-                # 下划线式标题连同上一行一起排除，代码块或空行之后的分隔线保留。
-                end = n - 2
-        if line.strip() and not re.match(r"^ {0,3}(?:#|>)", line):
-            previous_text = n
-    if start is None:
-        return ""
-    return "\n".join(source[start - 1:end]).rstrip("\n")
+            start = n - 1
+            continue
+        if not include or start is None or end is not None:
+            continue
+        if n != previous + 1:  # 中间跳过了代码块
+            paragraph = None
+            after_container = False
+        previous = n
+        heading = HEADING.match(line)
+        if heading and not nested and len(heading[1]) <= 2:
+            end = n - 1
+        elif paragraph is not None and UNDERLINE.fullmatch(line):
+            if after_container:
+                raise Problem(f"{COVER}:{n} 列表或引用续段和标题边界不清，请缩进续段或改用独立的 ## 标题")
+            end = paragraph
+        elif not line.strip() or heading or SEPARATOR.fullmatch(line):
+            paragraph = None
+            after_container = False
+        elif nested:
+            paragraph = None
+            after_container = True
+        elif paragraph is None:
+            paragraph = n - 1
+    if not include or start is None:
+        return "", 0
+    return "\n".join(cover.split("\n")[start:end]).rstrip("\n"), start
 
 
 def target(raw, page):
@@ -268,9 +297,9 @@ def target(raw, page):
     return posixpath.normpath(posixpath.join(posixpath.dirname(page), path))
 
 
-def references(page, text, allowed):
-    for n, line in lines(text, page):
-        where = f"{page}:{n}"
+def references(page, text, allowed, offset=0):
+    for n, line, _ in lines(text, page):
+        where = f"{page}:{n + offset}"
         # 只掩去另有 target() 校验的目的地，保留标签、图片说明和悬停标题。
         # 行内代码也会出现在实际读本中，所以先核对可见路径，再跳过示例链接。
         def visible(match):
@@ -281,8 +310,7 @@ def references(page, text, allowed):
         visible_text = LINK.sub(visible, line)
         # 行内代码中的“链接”只是文字，目的地同样可见。
         inline = " ".join(m[0] for m in INLINE_CODE.finditer(line))
-        if LOCAL.search(html.unescape(visible_text + " " + inline)):
-            raise Problem(f"{where} 发现疑似本机或工作区路径，请改用公开相对路径或脱敏示例")
+        check_visible(visible_text + " " + inline, where)
         line = INLINE_CODE.sub(" ", line)
         for match in LINK.finditer(line):
             try:
@@ -300,7 +328,7 @@ def references(page, text, allowed):
             raise Problem(f"{where} 发现可疑本机路径或无法安全解析的嵌入，请改用单行相对链接或围栏示例")
 
 
-def collect(book, rows, cover, include_index):
+def collect(book, rows, cover, include_index, cover_offset=0):
     pages = {COVER: cover}
     for row in rows:
         text = book.text(row.path)
@@ -311,7 +339,7 @@ def collect(book, rows, cover, include_index):
         pages[INDEX] = book.text(INDEX)
     resources = {}
     for page, text in pages.items():
-        for name, where in references(page, text, pages):
+        for name, where in references(page, text, pages, cover_offset if page == COVER else 0):
             if name not in resources:
                 try:
                     resources[name] = book.read(name)
@@ -367,7 +395,8 @@ def execute(args, result):
     book = Book(args.book, args.rev)
     result["rev"] = book.rev
     title, cover, rows = contents(book, result["warnings"])
-    preface = public_preface(cover)
+    include_preface = not exporting or (not args.preview and args.through is None)
+    preface, offset = public_preface(cover, include_preface)
     if exporting:
         out = args.out.expanduser()
         if os.path.lexists(out):
@@ -385,14 +414,13 @@ def execute(args, result):
             if args.with_index and end < len(rows):
                 raise Problem("--with-index 只能用于全书，请移除该选项或取全书", 2)
             rows = rows[:end]
-        # 试读和显式节选仍只用生成的封面。公开前言也须通过 collect 的引用核对。
-        if args.preview or args.through is not None:
-            preface = ""
-        cover = render(title, rows, book.rev, args.preview, args.with_index, preface)
+        # 书名、卷名与章名已按原目录检查。只读取本次会交付的前言及其资源。
+        cover = preface
     result["chapters"] = [row.number for row in rows]
     include_index = args.with_index if exporting else book.has_index()
-    pages, resources = collect(book, rows, cover, include_index)
+    pages, resources = collect(book, rows, cover, include_index, offset if exporting else 0)
     if exporting:
+        pages[COVER] = render(title, rows, book.rev, args.preview, args.with_index, cover)
         write_copy(out, rows, pages, resources)
         result["out"] = str(out)
 
