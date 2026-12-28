@@ -96,6 +96,24 @@ print([(d.available("北库", n), d.scans) for n in {days!r}])
     def test_new_story_export(self):
         self.check_sample("1.1.1/渡口写作班")
 
+    def test_112_equipment_export(self):
+        self.check_sample("1.1.2/小说")
+
+    def test_112_workshop_export(self):
+        self.check_sample("1.1.2/渡口写作班")
+
+    def test_inventory_changes_do_not_invalidate_either_cache(self):
+        for key in ("room", "(room, days)"):
+            with self.subTest(key=key):
+                put(self.tmp, "rental.py", SOURCE.replace("key = room", "key = " + key))
+                put(self.tmp, "query.py", """from rental import Desk
+d = Desk()
+print(d.available("北库", 2), d.scans)
+d.stock["北库"].remove(("W02", 2))
+print(d.available("北库", 2), d.scans)
+""")
+                self.assertEqual(self.python("query.py").stdout, "('B07', 'W02') 1\n" * 2)
+
     def test_workshop_update(self):
         # 教材、标签、机号均为夹具，调用实际安装器。区别检查差异与允许覆盖。
         repo = self.tmp / "教材"
@@ -165,7 +183,7 @@ print([(d.available("北库", n), d.scans) for n in {days!r}])
         git(a, "init", "-q")
         baseline = commit(a)
         put(b, "README.md", "# 放学铃\n\n## 目录\n")
-        put(b, "_工作区/创作.md", f"规则版本：ruan-project2novel 1.1.1\n\n"
+        put(b, "_工作区/创作.md", f"规则版本：ruan-project2novel 1.1.2\n\n"
             f"## 书与来源\n相对小说仓 ../../来源，A {baseline}。读者会 Python。\n\n"
             "## 主线与人物\n学生要定拍摄日。\n\n## 覆盖与学习\n判断能否复用一次查询。\n\n"
             "## 写作约定\n无附加要求。\n\n## 待办与审读\n待试写。\n")

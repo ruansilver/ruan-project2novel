@@ -88,7 +88,8 @@ class InstallTests(Case):
         version = re.search(r'(?m)^  version: "([^"]+)"$', entry)[1]
         design = (ROOT / "design" / "versions" / (version + ".md")).read_text(encoding="utf-8")
         self.assertIn(f'version: "{version}"\nstatus: approved', design)
-        for page in [*self.target.glob("references/*.md"), self.target / "templates/小说/_工作区/创作.md"]:
+        for page in [*self.target.glob("references/*.md"), self.target / "templates/小说/_工作区/创作.md",
+                     self.target / "templates/探索/00-任务说明.md"]:
             self.assertIn(version, page.read_text(encoding="utf-8"))
         metadata = (self.target / "agents/openai.yaml").read_text(encoding="utf-8")
         self.assertIn(f"${NAME}", metadata)
