@@ -27,10 +27,17 @@ class Problem(Exception):
 
 
 def git(root, *args):
+    # 从钩子或另一仓库启动时，定位变量可优先于 -C。只清理子进程，
+    # 不改调用者环境。工作树、引用、对象和索引都交给目标仓自行解析。
+    env = dict(os.environ, LC_ALL="C")
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"):
+        env.pop(name, None)
     run = subprocess.run(
         ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(root),
          "-c", "core.warnAmbiguousRefs=true", *args],
-        capture_output=True, env=dict(os.environ, LC_ALL="C"),
+        capture_output=True, env=env,
     )
     if args[0] == "rev-parse" and b"ambiguous" in run.stderr:
         raise Problem("稿本名称不唯一，请用完整提交号、refs/heads/分支或 refs/tags/标签", 3)
@@ -93,33 +100,70 @@ class Book:
 
     def text(self, name):
         try:
-            return self.read(name).decode("utf-8").replace("\r\n", "\n")
+            return self.read(name).decode("utf-8-sig").replace("\r\n", "\n")
         except UnicodeDecodeError:
             raise Problem(f"{name} 请保存为 UTF-8") from None
 
 
+QUOTE = re.compile(r"^ {0,3}> ?")
+BULLET = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
+
+
 def lines(text, page):
-    """保留行号。围栏内的文字不充当标题、目录项或链接。"""
+    """只为判断代码范围剥去列表缩进和引用符。返回原文及原行号。"""
     fence = None
-    indented = True
-    for number, line in enumerate(text.split("\n"), 1):
-        if not fence and indented and line.startswith(("    ", "\t")):
-            continue
-        indented = not line.strip()
-        match = FENCE.match(line)
-        if match:
-            marker, tail = match.groups()
-            if fence is None:
-                fence = marker
-                start = number
+    parents = []  # 按嵌套顺序记下每层的列表缩进或引用符
+    can_indent = True
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.expandtabs(4)
+        for i, prefix in enumerate(parents):
+            if prefix == ">":
+                quote = QUOTE.match(line)
+                if quote:
+                    line = line[quote.end():]
+                    continue
+            elif not line.strip() or line.startswith(prefix):
+                line = line[len(prefix):]
                 continue
-            if marker[0] == fence[0] and len(marker) >= len(fence) and not tail.strip():
+            if fence:
+                raise Problem(f"{page}:{fence[1]} 列表或引用内的代码围栏未闭合，请检查缩进")
+            del parents[i:]
+            can_indent = True
+            break
+
+        if fence:
+            marker = fence[0]
+            end = FENCE.match(line)
+            if end and end[1][0] == marker[0] and len(end[1]) >= len(marker) and not end[2].strip():
                 fence = None
-                continue
-        if fence is None:
-            yield number, line
+                can_indent = True
+            continue
+
+        # 例如列表标记“- ”占两列。下一段四格缩进只剩两格，仍应查链接。
+        while True:
+            quote = QUOTE.match(line)
+            bullet = BULLET.match(line)
+            if quote:
+                parents.append(">")
+                line = line[quote.end():]
+            elif bullet:
+                padding = len(bullet[1])
+                width = bullet.start(1) + (padding if 1 <= padding <= 4 else 1)
+                parents.append(" " * width)
+                line = line[width:]
+            else:
+                break
+            can_indent = True
+        if can_indent and line.startswith("    "):
+            continue
+        match = FENCE.match(line)
+        if match and not (match[1][0] == "`" and "`" in match[2]):
+            fence = (match[1], number)
+            continue
+        can_indent = not line.strip() or bool(re.match(r"^ {0,3}#{1,6}(?: |$)", line))
+        yield number, raw
     if fence:
-        raise Problem(f"{page}:{start} 代码围栏未闭合，请补齐结束标记")
+        raise Problem(f"{page}:{fence[1]} 代码围栏未闭合，请补齐结束标记")
 
 
 class Chapter(NamedTuple):
@@ -140,7 +184,8 @@ def contents(book, warnings):
     title = text.split("\n", 1)[0]
     if not title.startswith("# ") or not plain(title[2:]):
         raise Problem("README.md:1 首行应为 # 纯文本书名")
-    start = next((n for n, line in lines(text, COVER) if line == "## 目录"), None)
+    # 前言可以讨论“目录”本身。只有围栏外的最后一个独立标题定义阅读顺序。
+    start = max((n for n, line in lines(text, COVER) if line == "## 目录"), default=None)
     if start is None:
         raise Problem("README.md 缺少独立的 ## 目录，请置于前言之后")
     source = text.split("\n")
@@ -177,11 +222,36 @@ UNSUPPORTED = re.compile(
     r"|<\s*(?:img|iframe|embed|object|script|style|video|audio|source|link)\b",
     re.I,
 )
+# 技术说明可以提到 /tmp/ 这样的通用目录名。具体本机文件另作处理。
 LOCAL = re.compile(
     r"file:/{1,3}|(?<![A-Za-z0-9])[a-z]:[\\/]|\\\\[^\\\s]+\\"
-    r"|/(?:home|Users|mnt|tmp|var|private|etc|root|Volumes|opt)/|~/|_工作区[/\\]",
+    r"|~/|_工作区[/\\]|/(?:home|Users|mnt|private|root|Volumes|tmp|var|etc|opt)/(?=[^\s`，。、：；！？）》”’\])},;])",
     re.I,
 )
+
+
+def public_preface(cover):
+    """仅选公开段落，遇下一个一级或二级标题即停。"""
+    start = None
+    end = None
+    source = cover.split("\n")
+    previous_text = 0
+    for n, line in lines(cover, COVER):
+        if line == "## 公开前言":
+            if start is not None:
+                raise Problem(f"{COVER}:{n} 公开前言重复，请只保留一处")
+            start = n
+        elif start is not None and end is None:
+            if re.match(r"^ {0,3}#{1,2}(?:[ \t]+|$)", line):
+                end = n - 1
+            elif previous_text == n - 1 and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line):
+                # 下划线式标题连同上一行一起排除，代码块或空行之后的分隔线保留。
+                end = n - 2
+        if line.strip() and not re.match(r"^ {0,3}(?:#|>)", line):
+            previous_text = n
+    if start is None:
+        return ""
+    return "\n".join(source[start - 1:end]).rstrip("\n")
 
 
 def target(raw, page):
@@ -200,8 +270,20 @@ def target(raw, page):
 
 def references(page, text, allowed):
     for n, line in lines(text, page):
-        line = INLINE_CODE.sub(" ", line)
         where = f"{page}:{n}"
+        # 只掩去另有 target() 校验的目的地，保留标签、图片说明和悬停标题。
+        # 行内代码也会出现在实际读本中，所以先核对可见路径，再跳过示例链接。
+        def visible(match):
+            part = 1 if match[1] else 2
+            start, end = match.span(part)
+            return line[match.start():start] + " " + line[end:match.end()]
+
+        visible_text = LINK.sub(visible, line)
+        # 行内代码中的“链接”只是文字，目的地同样可见。
+        inline = " ".join(m[0] for m in INLINE_CODE.finditer(line))
+        if LOCAL.search(html.unescape(visible_text + " " + inline)):
+            raise Problem(f"{where} 发现疑似本机或工作区路径，请改用公开相对路径或脱敏示例")
+        line = INLINE_CODE.sub(" ", line)
         for match in LINK.finditer(line):
             try:
                 name = target(match[1] or match[2], page)
@@ -214,7 +296,7 @@ def references(page, text, allowed):
             elif name not in allowed:
                 raise Problem(f"{where} {name} 不在本次读本内，请核对章节、索引或公开资源路径")
         rest = LINK.sub("", line)
-        if LOCAL.search(rest) or UNSUPPORTED.search(rest):
+        if UNSUPPORTED.search(rest):
             raise Problem(f"{where} 发现可疑本机路径或无法安全解析的嵌入，请改用单行相对链接或围栏示例")
 
 
@@ -238,10 +320,12 @@ def collect(book, rows, cover, include_index):
     return pages, resources
 
 
-def render(title, rows, rev, preview, index):
+def render(title, rows, rev, preview, index, preface):
     label = "未定稿试读范围" if preview else "阅读范围"
     body = [title, "", f"**{label} · {rev[:12]} · {rows[0].number} 至 {rows[-1].number}**",
             "", "请按目录顺序阅读。反馈时可以引用原句或章末的定位号。", ""]
+    if preface:
+        body.extend([preface, ""])
     if index:
         body.extend([f"[读后索引]({INDEX})", ""])
     body.extend(["## 目录", ""])
@@ -283,6 +367,7 @@ def execute(args, result):
     book = Book(args.book, args.rev)
     result["rev"] = book.rev
     title, cover, rows = contents(book, result["warnings"])
+    preface = public_preface(cover)
     if exporting:
         out = args.out.expanduser()
         if os.path.lexists(out):
@@ -300,7 +385,10 @@ def execute(args, result):
             if args.with_index and end < len(rows):
                 raise Problem("--with-index 只能用于全书，请移除该选项或取全书", 2)
             rows = rows[:end]
-        cover = render(title, rows, book.rev, args.preview, args.with_index)
+        # 试读和显式节选仍只用生成的封面。公开前言也须通过 collect 的引用核对。
+        if args.preview or args.through is not None:
+            preface = ""
+        cover = render(title, rows, book.rev, args.preview, args.with_index, preface)
     result["chapters"] = [row.number for row in rows]
     include_index = args.with_index if exporting else book.has_index()
     pages, resources = collect(book, rows, cover, include_index)
