@@ -1,0 +1,18 @@
+# 只在本地保存原始讨论、研究与实验现场
+/design/history/
+/ruan项目小说skills/
+/.work/
+/dist/
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.skill
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
