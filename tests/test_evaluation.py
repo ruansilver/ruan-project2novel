@@ -3,11 +3,9 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
-import textwrap
 
-from support import Case, INSTALL, NAME, ROOT, commit, git, put, snapshot
+from support import Case, INSTALL, NAME, ROOT, commit, files, git, put, snapshot
 
 
 EVAL = ROOT / "evals"
@@ -15,14 +13,20 @@ SOURCE = (EVAL / "器材室/rental.py").read_text(encoding="utf-8")
 
 
 class Evaluation(Case):
-    def test_count_each_record_as_in_story(self):
-        story = (EVAL / "小说/正文/C001.md").read_text(encoding="utf-8")
-        loop = re.search(r"```python\n(picked = .*?)\n```", story, re.S)[1]
-        old = next(line for line in SOURCE.splitlines() if "result = tuple" in line)
-        put(self.tmp, "rental.py", SOURCE.replace(old, textwrap.indent(loop, "        ")))
+    def test_record_visits_with_and_without_cache(self):
+        # 在夹具里观察实际遍历，保留对三次/六次读取的断言。正文可以换变量或删去打印实验。
+        put(self.tmp, "rental.py", SOURCE)
         put(self.tmp, "count.py", """from rental import Desk
+
+class LoggedStock(list):
+    def __iter__(self):
+        for item in super().__iter__():
+            print("读到", item[0])
+            yield item
+
 for clear in (False, True):
     d = Desk()
+    d.stock["北库"] = LoggedStock(d.stock["北库"])
     for _ in range(2):
         if clear:
             d.cache.clear()
@@ -45,18 +49,105 @@ for clear in (False, True):
             shutil.copyfile(EVAL / "器材室/run.py", folder / "run.py")
             self.assertEqual(self.python("run.py", cwd=folder).stdout, expected)
 
-    def test_sample_export(self):
-        self.python(INSTALL, "--skills-dir", self.tmp / "Skills")
-        script = self.tmp / "Skills" / NAME / "scripts/project2novel.py"
-        book = self.tmp / "小说"
-        shutil.copytree(EVAL / "小说", book)
+    def test_revised_story_experiments(self):
+        # 每组新建一个对象，组内保持同一份缓存。读者看到的现象和作者的换条件题分开核实。
+        self.assertEqual(SOURCE.count("key = room"), 1)
+        revised = SOURCE.replace("key = room", "key = (room, days)")
+        pair = ("B07", "W02")
+        all_codes = pair + ("R09",)
+        for text, days, expected in [
+            (SOURCE, (2, 5, 6), [(pair, 1)] * 3),
+            (SOURCE, (6, 2, 6), [((), 1)] * 3),
+            (revised, (6, 2, 6), [((), 1), (pair, 2), ((), 2)]),
+            (SOURCE, (5, 1), [(("B07",), 1)] * 2),
+            (SOURCE, (1,), [(all_codes, 1)]),
+            (revised, (5, 1, 1), [(("B07",), 1), (all_codes, 2), (all_codes, 2)]),
+            (revised, (2, 5, 6, 6), [(pair, 1), (("B07",), 2), ((), 3), ((), 3)]),
+        ]:
+            with self.subTest(days=days):
+                put(self.tmp, "rental.py", text)
+                put(self.tmp, "query.py", f"""from rental import Desk
+d = Desk()
+print([(d.available("北库", n), d.scans) for n in {days!r}])
+""")
+                self.assertEqual(self.python("query.py").stdout.strip(), repr(expected))
+
+    def check_sample(self, source):
+        book = self.tmp / "一份新稿"
+        shutil.copytree(EVAL / source, book)
         git(book, "init", "-q")
         rev = commit(book)
+        dest = self.tmp / "试读本"
+        self.python(INSTALL, "--skills-dir", self.tmp / "Skills")
+        script = self.tmp / "Skills" / NAME / "scripts/project2novel.py"
         self.python(script, "check", "--book", book, "--rev", rev)
-        out = self.tmp / "试读"
-        self.python(script, "export", "--preview", "--book", book, "--rev", rev, "--out", out)
-        self.assertTrue((out / "正文/C001.md").is_file())
-        self.assertFalse((out / "_工作区").exists())
+        self.python(script, "export", "--preview", "--book", book, "--rev", rev, "--out", dest)
+        self.assertEqual({p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()},
+                         {"README.md", "正文/C001.md"})
+        self.assertIn((book / "正文/C001.md").read_text(encoding="utf-8").strip(),
+                      (dest / "正文/C001.md").read_text(encoding="utf-8"))
+
+    def test_sample_export(self):
+        self.check_sample("小说")
+
+    def test_revised_sample_export(self):
+        self.check_sample("1.1.1/小说")
+
+    def test_new_story_export(self):
+        self.check_sample("1.1.1/渡口写作班")
+
+    def test_workshop_update(self):
+        # 教材、标签、机号均为夹具，调用实际安装器。区别检查差异与允许覆盖。
+        repo = self.tmp / "教材"
+        src = repo / "src" / NAME
+        installer = put(repo, "install/install.py", INSTALL.read_bytes())
+        git(repo, "init", "-q")
+        git(repo, "config", "core.autocrlf", "false")
+        put(src, "agents/openai.yaml", "name: workshop\n")
+        put(src, "scripts/project2novel.py", "# 教材\n")
+
+        def package(version, question):
+            put(src, "SKILL.md", f"版本 {version}\n[开场](templates/开场.md)\n")
+            put(src, "templates/开场.md", question + "\n")
+            git(repo, "tag", "v" + version, commit(repo))
+
+        def run(seat, *options, code=0, script=installer):
+            before = files(seat)
+            result = self.python(script, "--skills-dir", seat, *options, code=code)
+            if options or code:
+                self.assertEqual(files(seat), before)
+            else:
+                self.assertEqual(files(seat / NAME), files(src))
+            return result.stderr.splitlines()[1:]
+
+        package("2.7.0", "写一次告别。")
+        seats = [self.tmp / str(i) for i in range(7, 12)]
+        for seat in seats:
+            run(seat)
+        seven, eight, nine, ten, eleven = seats
+        put(eight / NAME, "templates/开场.md", "末班船那天，谁没上船？\n")
+        extra = put(nine / NAME, "渡口.txt", "那天没上船的是我。")
+        put(ten / NAME, "templates/开场.md", "写一次告别。 \n")
+        beside = put(eleven, "渡口.txt", extra.read_bytes())
+        package("2.8.0", "写下那人走前最后一句话。")
+        changed = ["内容不同 SKILL.md", "内容不同 templates/开场.md"]
+        for seat in (seven, eight, ten, eleven):
+            self.assertEqual(run(seat, "--check", code=1), changed)
+        self.assertIn("额外文件 渡口.txt", run(nine, "--check", code=1))
+        run(seven)
+        for seat in (eight, nine, ten):
+            run(seat, code=1)
+        extra.rename(nine / "渡口.txt")
+        self.assertEqual(run(nine, "--check", code=1), changed)
+        run(nine)
+        # 另一临时仓仅有新版标签，未触碰任何已有标签。
+        short = self.tmp / "只有新版"
+        shutil.copytree(repo, short, ignore=shutil.ignore_patterns(".git"))
+        git(short, "init", "-q")
+        git(short, "tag", "v2.8.0", commit(short))
+        run(eleven, code=1, script=short / "install/install.py")
+        run(eleven)
+        self.assertEqual(beside.read_bytes(), (nine / "渡口.txt").read_bytes())
 
     def test_devdocs_archive_roundtrip(self):
         script = Path(os.getenv("RUAN_DEVDOCS", str(
@@ -74,7 +165,7 @@ for clear in (False, True):
         git(a, "init", "-q")
         baseline = commit(a)
         put(b, "README.md", "# 放学铃\n\n## 目录\n")
-        put(b, "_工作区/创作.md", f"规则版本：ruan-project2novel 1.0.0\n\n"
+        put(b, "_工作区/创作.md", f"规则版本：ruan-project2novel 1.1.1\n\n"
             f"## 书与来源\n相对小说仓 ../../来源，A {baseline}。读者会 Python。\n\n"
             "## 主线与人物\n学生要定拍摄日。\n\n## 覆盖与学习\n判断能否复用一次查询。\n\n"
             "## 写作约定\n无附加要求。\n\n## 待办与审读\n待试写。\n")
