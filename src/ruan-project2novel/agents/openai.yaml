@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ruan 项目技术小说"
+  short_description: "从真实 Git 项目写中文连载小说，让读者跟着人物推演代码与取舍"
+  default_prompt: "请用 $ruan-project2novel 把当前 Git 项目写成中文技术小说，从一次影响用户的选择开始，带我看懂代码和工程取舍。"
